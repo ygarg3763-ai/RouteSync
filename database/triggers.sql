@@ -7,8 +7,8 @@
 --
 -- This file creates 4 business-rule triggers across 3 tables:
 --
--- TRIGGER 1 & 3 (combined): Trip validation
---   - trg_trip_before_insert — validates driver role + route status
+-- TRIGGER 1, 3 & 5 (combined): Trip validation
+--   - trg_trip_before_insert — validates driver role, route status, and organization consistency
 --   - trg_trip_before_update — same checks on update
 --
 -- TRIGGER 2: Field Report validation
@@ -19,9 +19,10 @@
 --   - trg_incident_after_insert — creates alerts for affected trips
 --
 -- Tables referenced (read-only, no schema changes):
---   `User`        — role, status columns
+--   `User`        — role, status, organization_id columns
+--   Vehicle       — organization_id column
 --   Route         — status column
---   Trip          — driver_id, route_id, status columns
+--   Trip          — vehicle_id, driver_id, route_id, status columns
 --   Field_Report  — user_id column
 --   Incident      — route_id, type, severity columns
 --   Alert         — insert target
@@ -42,15 +43,19 @@ DROP TRIGGER IF EXISTS trg_field_report_before_update;
 DROP TRIGGER IF EXISTS trg_incident_after_insert;
 
 -- ============================================================
--- TRIGGER 1 & 3 (COMBINED): BEFORE INSERT on Trip
+-- TRIGGER 1, 3 & 5 (COMBINED): BEFORE INSERT on Trip
 -- ============================================================
 -- Business Rules:
 --   Rule 1: Only an active User with role = 'driver' can be
 --           assigned as driver_id on a Trip.
 --   Rule 3: A Trip cannot be created on a Route whose
 --           status = 'blocked'.
+--   Rule 5: Cross-organization assignment validation:
+--           The assigned driver and vehicle must belong to the same
+--           organization (organizations must use their own vehicles
+--           and drivers).
 --
--- These two rules are combined into one BEFORE INSERT trigger
+-- These rules are combined into one BEFORE INSERT trigger
 -- to keep the implementation clean and avoid any compatibility
 -- issues with multiple triggers on the same table/event.
 -- ============================================================
@@ -62,6 +67,8 @@ FOR EACH ROW
 BEGIN
     DECLARE v_driver_role   ENUM('admin', 'logistics_manager', 'driver', 'field_officer');
     DECLARE v_driver_status ENUM('active', 'inactive');
+    DECLARE v_driver_org    INT;
+    DECLARE v_vehicle_org   INT;
     DECLARE v_route_status  ENUM('accessible', 'partially_accessible', 'high_risk', 'blocked');
 
     -- -------------------------------------------------------
@@ -70,8 +77,8 @@ BEGIN
     --   (a) has role = 'driver'
     --   (b) has status = 'active'
     -- -------------------------------------------------------
-    SELECT role, status
-    INTO v_driver_role, v_driver_status
+    SELECT role, status, organization_id
+    INTO v_driver_role, v_driver_status, v_driver_org
     FROM `User`
     WHERE user_id = NEW.driver_id;
 
@@ -94,16 +101,30 @@ BEGIN
         SIGNAL SQLSTATE '45000'
         SET MESSAGE_TEXT = 'Cannot create a trip on a blocked route';
     END IF;
+
+    -- -------------------------------------------------------
+    -- Rule 5: Cross-Organization Assignment Validation
+    -- Driver and Vehicle must belong to the same Organization.
+    -- -------------------------------------------------------
+    SELECT organization_id
+    INTO v_vehicle_org
+    FROM Vehicle
+    WHERE vehicle_id = NEW.vehicle_id;
+
+    IF v_driver_org != v_vehicle_org THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Assigned driver and vehicle must belong to the same organization';
+    END IF;
 END$$
 
 DELIMITER ;
 
 -- ============================================================
--- TRIGGER 1 & 3 (COMBINED): BEFORE UPDATE on Trip
+-- TRIGGER 1, 3 & 5 (COMBINED): BEFORE UPDATE on Trip
 -- ============================================================
 -- Same validations as the INSERT trigger, applied on UPDATE
--- so that driver_id and route_id cannot be changed to invalid
--- values after the Trip is created.
+-- so that driver_id, vehicle_id, and route_id cannot be changed
+-- to invalid values after the Trip is created.
 -- ============================================================
 DELIMITER $$
 
@@ -113,6 +134,8 @@ FOR EACH ROW
 BEGIN
     DECLARE v_driver_role   ENUM('admin', 'logistics_manager', 'driver', 'field_officer');
     DECLARE v_driver_status ENUM('active', 'inactive');
+    DECLARE v_driver_org    INT;
+    DECLARE v_vehicle_org   INT;
     DECLARE v_route_status  ENUM('accessible', 'partially_accessible', 'high_risk', 'blocked');
 
     -- -------------------------------------------------------
@@ -144,6 +167,27 @@ BEGIN
         IF v_route_status = 'blocked' THEN
             SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Cannot create a trip on a blocked route';
+        END IF;
+    END IF;
+
+    -- -------------------------------------------------------
+    -- Rule 5: Cross-Organization Assignment Validation (on update)
+    -- Re-validate if either driver_id or vehicle_id changes.
+    -- -------------------------------------------------------
+    IF NEW.driver_id != OLD.driver_id OR NEW.vehicle_id != OLD.vehicle_id THEN
+        SELECT organization_id
+        INTO v_driver_org
+        FROM `User`
+        WHERE user_id = NEW.driver_id;
+
+        SELECT organization_id
+        INTO v_vehicle_org
+        FROM Vehicle
+        WHERE vehicle_id = NEW.vehicle_id;
+
+        IF v_driver_org != v_vehicle_org THEN
+            SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Assigned driver and vehicle must belong to the same organization';
         END IF;
     END IF;
 END$$
@@ -217,7 +261,7 @@ DELIMITER ;
 --   When a new Incident is created, automatically generate
 --   Alerts for every Trip that:
 --     (a) uses the same route_id as the Incident
---     (b) has status = 'in_progress' OR status = 'delayed'
+--     (b) has status = 'planned', 'in_progress', or 'delayed'
 --
 -- Alert details:
 --   - type        = 'route_disruption'
@@ -227,7 +271,8 @@ DELIMITER ;
 --
 -- Notes:
 --   - Completed and cancelled trips are NOT alerted.
---   - Planned trips are NOT alerted (not yet on the road).
+--   - Planned trips are included because an upcoming dispatch may be
+--     affected by the newly reported disruption.
 --   - The UNIQUE(incident_id, trip_id) constraint on Alert
 --     prevents duplicates. INSERT IGNORE is used as a safeguard.
 --   - Route status is NOT modified here; route accessibility
@@ -235,16 +280,14 @@ DELIMITER ;
 --     the submitted case study.
 --   - Trip status is NOT modified here.
 -- ============================================================
+DROP TRIGGER IF EXISTS trg_incident_after_insert;
+
 DELIMITER $$
 
 CREATE TRIGGER trg_incident_after_insert
 AFTER INSERT ON Incident
 FOR EACH ROW
 BEGIN
-    -- Insert alerts for all in_progress or delayed trips on
-    -- the affected route. INSERT IGNORE respects the
-    -- UNIQUE(incident_id, trip_id) constraint and silently
-    -- skips any duplicate.
     INSERT IGNORE INTO Alert (incident_id, trip_id, type, severity, status, message)
     SELECT
         NEW.incident_id,
@@ -259,7 +302,7 @@ BEGIN
         )
     FROM Trip t
     WHERE t.route_id = NEW.route_id
-      AND t.status IN ('planned', 'in_progress')
+      AND t.status IN ('planned', 'in_progress', 'delayed');
 END$$
 
 DELIMITER ;
@@ -268,17 +311,18 @@ DELIMITER ;
 -- TRIGGER CREATION COMPLETE
 -- ============================================================
 -- Triggers created:
---   1. trg_trip_before_insert         (Trip — driver + route validation)
---   2. trg_trip_before_update         (Trip — driver + route validation)
+--   1. trg_trip_before_insert         (Trip — driver + route + organization validation)
+--   2. trg_trip_before_update         (Trip — driver + route + organization validation)
 --   3. trg_field_report_before_insert (Field_Report — field_officer validation)
 --   4. trg_field_report_before_update (Field_Report — field_officer validation)
 --   5. trg_incident_after_insert      (Incident — auto-generate alerts)
 --
--- 4 Business Rules enforced:
+-- 5 Business Rules enforced:
 --   Rule 1: Only active drivers can be assigned to trips
 --   Rule 2: Only active field officers can submit reports
 --   Rule 3: Blocked routes cannot be assigned to trips
---   Rule 4: Alerts auto-generated for affected trips on incident
+--   Rule 4: Alerts auto-generated for affected planned and active trips on incident
+--   Rule 5: Cross-organization validation — driver and vehicle must belong to the same organization
 -- ============================================================
 
 
@@ -343,20 +387,21 @@ DELIMITER ;
 --
 -- Verify alerts were generated:
 -- SELECT * FROM Alert WHERE incident_id = LAST_INSERT_ID();
--- Expected: One Alert row per in_progress/delayed Trip on that route.
+-- Expected: One Alert row per planned, in_progress, or delayed Trip on that route.
 -- Alert fields: type = 'route_disruption', severity = 'severe', status = 'active'
 
 -- ----------------------------------------------------------
--- TEST 7: No Alerts for Completed/Cancelled Trips (should NOT create alerts)
+-- TEST 7: Completed and Cancelled Trips Do Not Receive Alerts
 -- ----------------------------------------------------------
--- Prerequisite: A Trip with status = 'completed' exists on route_id = Y.
+-- Prerequisite: Completed, cancelled, and planned trips exist on route_id = Y.
 --
 -- INSERT INTO Incident (location_id, route_id, type, severity, description, status)
 -- VALUES (<location_on_route_Y>, <route_Y>, 'flood', 'critical', 'Flash flood on route.', 'reported');
 --
--- Verify NO alerts were generated for completed trips:
+-- Verify planned trips are alerted while completed and cancelled trips are not:
 -- SELECT * FROM Alert WHERE incident_id = LAST_INSERT_ID();
--- Expected: No rows (or only rows for in_progress/delayed trips on that route).
+-- Expected: Planned, in_progress, and delayed trips may receive alerts;
+--           completed and cancelled trips do not.
 
 -- ----------------------------------------------------------
 -- TEST 8: Duplicate Alert Prevention (UNIQUE constraint)
@@ -365,3 +410,19 @@ DELIMITER ;
 -- INSERT INTO Alert (incident_id, trip_id, type, severity, status, message)
 -- VALUES (<existing_incident_id>, <existing_trip_id>, 'route_disruption', 'severe', 'active', 'Duplicate test');
 -- Expected: ERROR 1062 — Duplicate entry for key 'incident_id'
+
+-- ----------------------------------------------------------
+-- TEST 9: Cross-Organization Assignment (should FAIL)
+-- ----------------------------------------------------------
+-- Attempting to assign Vehicle from Org 2 to Driver from Org 4:
+-- INSERT INTO Trip (vehicle_id, driver_id, route_id, planned_start_time, planned_end_time, status)
+-- VALUES (4, 14, 1, '2026-09-10 08:00:00', '2026-09-10 18:00:00', 'planned');
+-- Expected: ERROR 1644 (45000): Assigned driver and vehicle must belong to the same organization
+
+-- ----------------------------------------------------------
+-- TEST 10: Valid Same-Organization Assignment (should SUCCEED)
+-- ----------------------------------------------------------
+-- Assigning Vehicle from Org 2 to Driver from Org 2:
+-- INSERT INTO Trip (vehicle_id, driver_id, route_id, planned_start_time, planned_end_time, status)
+-- VALUES (4, 8, 1, '2026-09-10 08:00:00', '2026-09-10 18:00:00', 'planned');
+-- Expected: Row inserted successfully.

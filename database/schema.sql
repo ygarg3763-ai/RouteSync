@@ -3,7 +3,7 @@
 -- Database Schema — MySQL 8+
 -- ============================================================
 -- Database: routesync_db
--- Tables: 12 (created in FK dependency order)
+-- Core tables: 12; authentication credentials are stored in one support table.
 -- ============================================================
 
 CREATE DATABASE IF NOT EXISTS routesync_db;
@@ -23,6 +23,7 @@ DROP TABLE IF EXISTS Incident;
 DROP TABLE IF EXISTS Trip;
 DROP TABLE IF EXISTS Route;
 DROP TABLE IF EXISTS Vehicle;
+DROP TABLE IF EXISTS Auth_Credential;
 DROP TABLE IF EXISTS User;
 DROP TABLE IF EXISTS Supply_Item;
 DROP TABLE IF EXISTS Location;
@@ -42,7 +43,7 @@ CREATE TABLE Organization (
     status          ENUM('active', 'inactive')       NOT NULL DEFAULT 'active',
     created_at      TIMESTAMP                        DEFAULT CURRENT_TIMESTAMP
 );
-
+DESCRIBE Organization;
 -- ============================================================
 -- TABLE 2: Location
 -- Level 0 — No FK dependencies
@@ -93,6 +94,18 @@ CREATE TABLE User (
     CONSTRAINT fk_user_organization
         FOREIGN KEY (organization_id) REFERENCES Organization(organization_id)
         ON DELETE RESTRICT
+);
+
+-- Supporting authentication table: keeps password hashes outside the 12-entity
+-- logistics model while allowing users to self-register with unique passwords.
+CREATE TABLE Auth_Credential (
+    user_id       INT PRIMARY KEY,
+    password_salt CHAR(32)  NOT NULL,
+    password_hash CHAR(128) NOT NULL,
+    changed_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CONSTRAINT fk_auth_credential_user
+        FOREIGN KEY (user_id) REFERENCES User(user_id)
+        ON DELETE CASCADE
 );
 
 -- ============================================================
@@ -161,6 +174,7 @@ CREATE TABLE Route (
 -- Rules:
 --   - Only users with role = 'driver' can be assigned (enforced by trigger)
 --   - Blocked routes cannot be selected (enforced by trigger)
+--   - Driver and Vehicle must belong to the same Organization (enforced by trigger)
 --   - Vehicle cannot have overlapping active trips (enforced in backend)
 --   - Driver cannot have overlapping active trips (enforced in backend)
 -- ============================================================

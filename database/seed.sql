@@ -164,10 +164,9 @@ VALUES
 --
 -- Statuses:
 --   Vehicles 1, 6, 8 → in_transit  (assigned to in_progress/delayed trips)
---   Vehicle 4         → assigned    (assigned to a planned trip)
---   Vehicles 3, 5, 7  → available
---   Vehicle 10        → unavailable (under maintenance)
---   Vehicles 2, 9     → available   (trips completed/cancelled)
+--   Vehicles 3, 4    → assigned    (assigned to planned trips: Trip 8 and Trip 1)
+--   Vehicles 2, 5, 7, 9 → available (completed/cancelled trips or spare)
+--   Vehicle 10       → unavailable (under maintenance)
 -- ============================================================
 
 INSERT INTO Vehicle (vehicle_id, organization_id, registration_number, type, capacity, status)
@@ -175,7 +174,7 @@ VALUES
     -- Organization 1: NDRA
     (1,  1, 'HP-01-AB-1234', 'Relief Cargo Truck',        5000.00, 'in_transit'),
     (2,  1, 'HP-01-CD-5678', 'Medical Supply Van',         2000.00, 'available'),
-    (3,  1, 'DL-01-EF-9012', 'Emergency Response Vehicle', 1500.00, 'available'),
+    (3,  1, 'DL-01-EF-9012', 'Emergency Response Vehicle', 1500.00, 'assigned'),
 
     -- Organization 2: Himalayan Relief Foundation
     (4,  2, 'HP-02-GH-3456', 'Relief Cargo Truck',        4500.00, 'assigned'),
@@ -227,6 +226,8 @@ VALUES
 --   • Every driver_id references a User with role='driver'
 --     and status='active'.
 --   • No trip references Route 8 (status='blocked').
+--   • Every trip has vehicle and driver belonging to the same organization
+--     (Rule 5: Cross-organization assignment validation).
 --
 -- Trip status distribution:
 --   Trip 1 → planned       (future, no actual times)
@@ -238,64 +239,70 @@ VALUES
 --   Trip 7 → cancelled     (no actual times)
 --   Trip 8 → planned       (future, no actual times)
 --
--- Driver and vehicle assignments avoid time overlaps:
---   Driver 3  (Vikram)  → Trip 2 only (current)
---   Driver 4  (Arun)    → Trip 5 (completed) + Trip 8 (future)
---   Driver 8  (Ramesh)  → Trip 3 (current) + Trip 1 (future)
---   Driver 11 (Sanjay)  → Trip 6 (completed) + Trip 4 (current)
---   Driver 14 (Harish)  → Trip 7 (cancelled) + Trip 1 (future)
---     NOTE: Trip 1 uses driver 14, not 8 — correcting overlap
+-- Driver and vehicle assignments (all within same organization, no time overlaps):
+--   Org 1 (NDRA):
+--     • Driver 3 (Vikram)  + Vehicle 1 → Trip 2 (in_progress, Aug 28)
+--     • Driver 4 (Arun)    + Vehicle 2 → Trip 5 (completed, Aug 25)
+--     • Driver 4 (Arun)    + Vehicle 3 → Trip 8 (planned, Sep 02)
+--   Org 2 (Himalayan Relief Foundation):
+--     • Driver 8 (Ramesh)  + Vehicle 6 → Trip 3 (in_progress, Aug 28)
+--     • Driver 8 (Ramesh)  + Vehicle 4 → Trip 1 (planned, Sep 05)
+--   Org 3 (MedLife):
+--     • Driver 11 (Sanjay) + Vehicle 8 → Trip 4 (delayed, Aug 27)
+--     • Driver 11 (Sanjay) + Vehicle 7 → Trip 6 (completed, Aug 23)
+--   Org 4 (SwiftMove Logistics):
+--     • Driver 14 (Harish) + Vehicle 9 → Trip 7 (cancelled, Aug 26)
 -- ============================================================
 
 INSERT INTO Trip (trip_id, vehicle_id, driver_id, route_id, planned_start_time, planned_end_time, actual_start_time, actual_end_time, status)
 VALUES
-    -- Trip 1: Planned future supply run Delhi → Chandigarh
-    (1,  4, 14, 1,
+    -- Trip 1: Planned future supply run Delhi → Chandigarh (Org 2: Vehicle 4 + Driver 8)
+    (1,  4,  8, 1,
      '2026-09-05 06:00:00', '2026-09-05 12:00:00',
      NULL, NULL,
      'planned'),
 
-    -- Trip 2: Currently in progress Chandigarh → Shimla
+    -- Trip 2: Currently in progress Chandigarh → Shimla (Org 1: Vehicle 1 + Driver 3)
     --   → Incident 3 will generate an alert for this trip
     (2,  1,  3, 2,
      '2026-08-28 06:00:00', '2026-08-28 12:00:00',
      '2026-08-28 06:30:00', NULL,
      'in_progress'),
 
-    -- Trip 3: Currently in progress Shimla → Kullu
+    -- Trip 3: Currently in progress Shimla → Kullu (Org 2: Vehicle 6 + Driver 8)
     --   → Incident 1 will generate an alert for this trip
     (3,  6,  8, 3,
      '2026-08-28 07:00:00', '2026-08-28 14:00:00',
      '2026-08-28 07:15:00', NULL,
      'in_progress'),
 
-    -- Trip 4: Delayed en route Kullu → Manali
+    -- Trip 4: Delayed en route Kullu → Manali (Org 3: Vehicle 8 + Driver 11)
     --   → Incident 2 will generate an alert for this trip
     (4,  8, 11, 4,
      '2026-08-27 08:00:00', '2026-08-27 11:00:00',
      '2026-08-27 08:30:00', NULL,
      'delayed'),
 
-    -- Trip 5: Completed supply delivery Mandi → Kullu
+    -- Trip 5: Completed supply delivery Mandi → Kullu (Org 1: Vehicle 2 + Driver 4)
     (5,  2,  4, 5,
      '2026-08-25 06:00:00', '2026-08-25 10:00:00',
      '2026-08-25 06:15:00', '2026-08-25 10:30:00',
      'completed'),
 
-    -- Trip 6: Completed medical delivery Dehradun → Rishikesh
+    -- Trip 6: Completed medical delivery Dehradun → Rishikesh (Org 3: Vehicle 7 + Driver 11)
     (6,  7, 11, 6,
      '2026-08-23 09:00:00', '2026-08-23 12:00:00',
      '2026-08-23 09:10:00', '2026-08-23 11:45:00',
      'completed'),
 
-    -- Trip 7: Cancelled trip (weather forecast)
+    -- Trip 7: Cancelled trip (Org 4: Vehicle 9 + Driver 14)
     (7,  9, 14, 1,
      '2026-08-26 06:00:00', '2026-08-26 12:00:00',
      NULL, NULL,
      'cancelled'),
 
-    -- Trip 8: Planned future supply run Rishikesh → Haridwar
-    (8,  5,  4, 7,
+    -- Trip 8: Planned future supply run Rishikesh → Haridwar (Org 1: Vehicle 3 + Driver 4)
+    (8,  3,  4, 7,
      '2026-09-02 08:00:00', '2026-09-02 10:00:00',
      NULL, NULL,
      'planned');
@@ -305,7 +312,8 @@ VALUES
 -- 8. SHIPMENT (12 records)
 -- ============================================================
 -- Mix of shipment statuses demonstrating the full lifecycle.
--- Some shipments are unassigned (trip_id = NULL).
+-- Some shipments are unassigned (trip_id = NULL). The cancelled Trip 7
+-- retains its cancelled shipment so every trip still has its required load.
 -- Some completed trips carry multiple shipments.
 --
 -- Active shipment statuses (for vw_organization_summary):
@@ -332,8 +340,8 @@ VALUES
     (8,  2, 1, '2026-09-05', 'normal',   'assigned',   NULL),
     -- Unassigned shipment awaiting trip assignment
     (9,  4, NULL, '2026-08-30', 'normal', 'created',    NULL),
-    -- Unassigned high-priority shipment awaiting assignment
-    (10, 4, NULL, '2026-08-30', 'high',   'created',    NULL),
+    -- Cancelled shipment carried by cancelled Trip 7
+    (10, 4, 7, '2026-08-26', 'high',   'cancelled',    NULL),
     -- Assigned shipment for planned Rishikesh → Haridwar trip (Trip 8)
     (11, 3, 8, '2026-09-02', 'normal',   'assigned',   NULL),
     -- Cancelled shipment (no longer needed)
@@ -431,8 +439,7 @@ VALUES
 --     → TRIGGER creates Alert (incident_id=3, trip_id=2)
 --
 --   Incident 4: Flood on Route 7 (Rishikesh–Haridwar)
---     → Trip 8 is planned (NOT in_progress/delayed)
---     → NO auto-alert generated
+--     → Trip 8 is planned and will receive an alert for this disruption
 --
 --   Incident 5: Road Blockage on Route 8 (Kullu–Rohtang)
 --     → No active trips on Route 8
@@ -460,7 +467,7 @@ VALUES
      '2026-08-28 11:00:00', 'reported',
      'Heavy rainfall on Chandigarh-Shimla national highway. Visibility reduced to under 50 meters near Kufri. Road surface waterlogged. Navigable with extreme caution only.'),
 
-    -- Incident 4: FLOOD — no auto-alert (Trip 8 is planned, not active)
+    -- Incident 4: FLOOD — alert generated for planned Trip 8
     (4, 8, 7, 'Flood', 'moderate',
      '2026-08-28 16:45:00', 'verified',
      'Moderate flooding near Rishikesh-Haridwar route along Ganga canal. Water level rising. Local drainage overwhelmed. Currently passable but situation deteriorating.'),
@@ -575,12 +582,12 @@ VALUES
 --   5. Shipments with supply items loaded onto trips
 --   6. Active trips in progress on mountain routes
 --   7. Incidents reported (landslide, road damage, weather)
---   8. Trigger auto-generates 3 alerts for affected trips
+--   8. Trigger auto-generates alerts for planned and active affected trips
 --   9. Field officers submit ground-truth reports
 --
 -- View verification:
 --   vw_active_trips          → 5 rows (Trips 1, 2, 3, 4, 8)
---   vw_affected_trips        → 3 rows (Alerts for Trips 2, 3, 4)
+--   vw_affected_trips        → 4 rows (Alerts for Trips 2, 3, 4, and 8)
 --   vw_route_status_overview → 8 rows (all routes with incident counts)
 --   vw_shipment_tracking     → 12 rows (all shipments with trip details)
 --   vw_organization_summary  → 4 rows (all organizations with statistics)

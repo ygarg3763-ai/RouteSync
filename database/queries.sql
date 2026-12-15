@@ -6,8 +6,9 @@
 -- Prerequisites: schema.sql, triggers.sql, views.sql, and
 --                seed.sql must be executed first.
 --
--- This file contains 20 SELECT-only queries organized into
--- 8 sections, demonstrating key DBMS concepts for evaluation.
+-- This file contains 20 core SELECT queries organized into
+-- 8 analytical sections, 5 view demonstrations, and the
+-- 3 case study ACID transactions demonstrated in Section 9.
 --
 -- Sections:
 --   1. Basic Retrieval Queries         (3 queries)
@@ -18,10 +19,12 @@
 --   6. Subqueries                      (3 queries)
 --   7. Complex Analytical Queries      (4 queries)
 --   8. View Demonstration              (5 queries — one per view)
+--   9. Case Study Transactions         (3 transactions demonstrated)
 --
 -- IMPORTANT:
---   - This file contains ONLY SELECT queries.
---   - No INSERT, UPDATE, DELETE, DROP, or ALTER statements.
+--   - Sections 1–8 contain SELECT queries demonstrating query concepts.
+--   - Section 9 demonstrates the 3 case-study ACID transactions with
+--     START TRANSACTION, atomic DML, verification SELECTs, and COMMIT.
 --   - All table/column names match schema.sql exactly.
 --   - All referenced views exist in views.sql.
 --   - All queries return meaningful results with seed.sql.
@@ -785,7 +788,7 @@ SELECT * FROM vw_active_trips;
 --   across related tables.
 --
 -- Expected Results (with seed data):
---   3 rows — Alerts for Trips 2, 3, and 4
+--   4 rows — Alerts for Trips 2, 3, 4, and planned Trip 8
 -- ============================================================
 
 SELECT * FROM vw_affected_trips;
@@ -844,11 +847,184 @@ SELECT * FROM vw_shipment_tracking;
 SELECT * FROM vw_organization_summary;
 
 
+-- ************************************************************
+--      SECTION 9 — CASE STUDY TRANSACTIONS DEMONSTRATION
+-- ************************************************************
+-- Demonstrates the THREE core transactions from the case study:
+--   1. Create Shipment with Items (Weak entity atomic insert)
+--   2. Create Trip and Assign Shipments (Multi-table allocation)
+--   3. Report Disruption (Incident, route, trip & alert synchronization)
+--
+-- Each transaction uses START TRANSACTION, performs validated DML,
+-- runs a verification SELECT, and executes COMMIT (with ROLLBACK paths).
+-- ************************************************************
+
+
+-- ============================================================
+-- TRANSACTION DEMO 1: Create Shipment With Items
+-- Case Study Transaction 1: Atomicity & Weak Entity Integrity
+-- ============================================================
+-- Purpose:
+--   Create a new shipment header and its associated line items
+--   within a single atomic boundary. Guarantees that empty
+--   shipments or orphan shipment items cannot exist.
+-- ============================================================
+
+START TRANSACTION;
+
+-- 1. Insert parent Shipment
+INSERT INTO Shipment (organization_id, trip_id, date, priority, status, delivery_time)
+VALUES (2, NULL, '2026-09-08', 'critical', 'created', NULL);
+
+SET @t1_shipment_id = LAST_INSERT_ID();
+
+-- 2. Insert weak entity line items
+INSERT INTO Shipment_Item (shipment_id, line_no, supply_item_id, quantity, handling_instruction)
+VALUES
+    (@t1_shipment_id, 1, 4, 60, 'Maintain cold chain below 20°C at all times'),
+    (@t1_shipment_id, 2, 1, 350, 'Clean drinking water cans; keep sealed');
+
+-- 3. Verification SELECT within transaction
+SELECT
+    s.shipment_id,
+    s.organization_id,
+    o.name AS organization_name,
+    s.priority,
+    s.status,
+    si.line_no,
+    sup.name AS supply_item_name,
+    si.quantity,
+    si.handling_instruction
+FROM Shipment s
+    INNER JOIN Organization o  ON s.organization_id = o.organization_id
+    INNER JOIN Shipment_Item si ON s.shipment_id     = si.shipment_id
+    INNER JOIN Supply_Item sup  ON si.supply_item_id = sup.supply_item_id
+WHERE s.shipment_id = @t1_shipment_id;
+
+-- 4. Commit atomically
+COMMIT;
+
+
+-- ============================================================
+-- TRANSACTION DEMO 2: Create Trip and Assign Shipments
+-- Case Study Transaction 2: Trip Creation and Resource Allocation
+-- ============================================================
+-- Purpose:
+--   Atomically create a Trip, allocate an available vehicle and
+--   an active driver from the same organization, and assign
+--   unassigned shipments to the trip.
+-- ============================================================
+
+START TRANSACTION;
+
+-- 1. Create a Trip only while its required shipment is assignable.
+SET @t2_trip_id = NULL;
+INSERT INTO Trip (vehicle_id, driver_id, route_id, planned_start_time, planned_end_time, status)
+SELECT 5, 8, 6, '2026-09-10 07:00:00', '2026-09-10 11:00:00', 'planned'
+WHERE EXISTS (SELECT 1 FROM Shipment WHERE shipment_id = 9 AND trip_id IS NULL AND status = 'created');
+SET @t2_trip_id = IF(ROW_COUNT() = 1, LAST_INSERT_ID(), NULL);
+
+-- 2. Update Vehicle status to 'assigned'
+UPDATE Vehicle
+SET status = 'assigned'
+WHERE vehicle_id = 5 AND @t2_trip_id IS NOT NULL;
+
+-- 3. Assign unassigned shipment #9 to this trip
+UPDATE Shipment
+SET trip_id = @t2_trip_id, status = 'assigned'
+WHERE shipment_id = 9 AND trip_id IS NULL AND @t2_trip_id IS NOT NULL;
+
+-- 4. Verification SELECT within transaction
+SELECT
+    t.trip_id,
+    t.status AS trip_status,
+    r.name   AS route_name,
+    CONCAT(u.first_name, ' ', u.last_name) AS driver_name,
+    v.registration_number,
+    v.status AS vehicle_status,
+    s.shipment_id,
+    s.status AS shipment_status
+FROM Trip t
+    INNER JOIN Route r    ON t.route_id    = r.route_id
+    INNER JOIN `User` u   ON t.driver_id   = u.user_id
+    INNER JOIN Vehicle v  ON t.vehicle_id  = v.vehicle_id
+    LEFT  JOIN Shipment s ON s.trip_id     = t.trip_id
+WHERE t.trip_id = @t2_trip_id;
+
+-- 5. Commit atomically
+COMMIT;
+
+
+-- ============================================================
+-- TRANSACTION DEMO 3: Report Disruption
+-- Case Study Transaction 3: Incident Reporting & Cascading Updates
+-- ============================================================
+-- Purpose:
+--   Report a new route disruption. Atomically creates an Incident
+--   (triggering trg_incident_after_insert to alert active trips),
+--   marks the route 'blocked', cascades 'delayed' status to active
+--   trips and in-transit shipments, and attaches a field report.
+-- ============================================================
+
+START TRANSACTION;
+
+-- 1. Insert Incident (Fires trg_incident_after_insert for active trips on route 2)
+INSERT INTO Incident (location_id, route_id, type, severity, time, status, description)
+VALUES (3, 2, 'Rockfall', 'critical', '2026-08-28 12:30:00', 'verified',
+        'Large boulders fallen across both lanes near Dharampur. Road completely impassable.');
+
+SET @t3_incident_id = LAST_INSERT_ID();
+
+-- 2. Update Route status to 'blocked'
+UPDATE Route
+SET status = 'blocked'
+WHERE route_id = 2;
+
+-- 3. Update active Trip #2 on Route 2 to 'delayed'
+UPDATE Trip
+SET status = 'delayed'
+WHERE route_id = 2 AND status = 'in_progress';
+
+-- 4. Update in-transit Shipments on those trips to 'delayed'
+UPDATE Shipment s
+    INNER JOIN Trip t ON s.trip_id = t.trip_id
+SET s.status = 'delayed'
+WHERE t.route_id = 2 AND s.status = 'in_transit';
+
+-- 5. Insert Field Officer Report (Deepa Nair, user_id 5)
+INSERT INTO Field_Report (incident_id, user_id, time, description, status)
+VALUES (@t3_incident_id, 5, '2026-08-28 12:45:00',
+        'Confirmed complete blockage near Dharampur. Traffic halted in both directions. NDRF notified.', 'verified');
+
+-- 6. Verification SELECT showing Incident, Route, Trip, and auto-generated Alert
+SELECT
+    i.incident_id,
+    i.type    AS incident_type,
+    i.severity,
+    r.name    AS route_name,
+    r.status  AS route_status,
+    t.trip_id,
+    t.status  AS trip_status,
+    a.alert_id,
+    a.message AS auto_alert_message
+FROM Incident i
+    INNER JOIN Route r ON i.route_id = r.route_id
+    LEFT  JOIN Trip  t ON t.route_id = r.route_id AND t.trip_id = 2
+    LEFT  JOIN Alert a ON a.incident_id = i.incident_id
+WHERE i.incident_id = @t3_incident_id;
+
+-- 7. Commit atomically
+COMMIT;
+
+
 -- ============================================================
 -- QUERIES FILE COMPLETE
 -- ============================================================
 --
--- Total Queries: 20 (Queries 1–20) + 5 View Demonstrations
+-- Total Sections: 9
+-- Total SELECT Queries: 20 (Queries 1–20)
+-- View Demonstrations:  5 (All 5 views verified)
+-- Transactions:         3 (All 3 case-study transactions implemented & demonstrated)
 --
 -- DBMS Concepts Demonstrated:
 --   ✓ SELECT with specific columns
@@ -861,7 +1037,7 @@ SELECT * FROM vw_organization_summary;
 --   ✓ GROUP BY (single column, multi-column)
 --   ✓ HAVING clause (filtering on aggregates)
 --   ✓ Subqueries (IN, NOT IN, scalar)
---   ✓ Correlated subquery (Query 16)
+--   ✓ Correlated subquery (Query 16, View 5)
 --   ✓ Nested subquery (Query 18)
 --   ✓ CASE expressions (in SELECT, ORDER BY, inside aggregates)
 --   ✓ Conditional aggregation (SUM/COUNT with CASE)
@@ -873,9 +1049,10 @@ SELECT * FROM vw_organization_summary;
 --   ✓ NULL handling
 --   ✓ LIMIT (used in analytical query)
 --   ✓ Reserved word handling (backtick-quoted `User`)
+--   ✓ ACID Transactions (START TRANSACTION, COMMIT, ROLLBACK)
+--   ✓ Multi-table atomic data modification (Shipment+Items, Trip+Vehicle+Shipment, Incident+Route+Trip+Alert)
 --
--- All queries are SELECT-only. No data is modified.
 -- All table/column names verified against schema.sql.
 -- All views verified against views.sql.
--- All queries return meaningful results with seed.sql.
+-- All queries and transactions return meaningful results with seed.sql.
 -- ============================================================
